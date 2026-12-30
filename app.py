@@ -40,35 +40,115 @@ def season_code():
     return f"{y % 100:02d}{(y + 1) % 100:02d}"
 
 
+def pois(mean, k):
+    return math.exp(-mean) * mean**k / math.factorial(k)
+
+
 def over(mean, line):
-    """Poisson: cəmin line-dan çox olma ehtimalı."""
-    k = int(line)
-    return 1 - sum(math.exp(-mean) * mean**i / math.factorial(i) for i in range(k + 1))
+    return 1 - sum(pois(mean, i) for i in range(int(line) + 1))
+
+
+def side(p, yes, no):
+    """İki tərəfdən ehtimalı yüksək olanı seçir."""
+    return (yes, p) if p >= 0.5 else (no, 1 - p)
+
+
+def load_results(div):
+    """Keçən və cari mövsümün nəticələri (köhnədən yeniyə)."""
+    cur = season_code()
+    y = int(cur[:2])
+    frames = []
+    for code in (f"{(y - 1) % 100:02d}{y:02d}", cur):
+        try:
+            frames.append(load_csv(f"{BASE}/mmz4281/{code}/{div}.csv"))
+        except Exception:
+            pass
+    return pd.concat(frames, ignore_index=True)
+
+
+def form(results, team):
+    """Son 5 oyun: Q = qələbə, H = heç-heçə, M = məğlubiyyət."""
+    games = results[(results.HomeTeam == team) | (results.AwayTeam == team)].tail(5)
+    out = []
+    for _, g in games.iterrows():
+        diff = g.FTHG - g.FTAG if g.HomeTeam == team else g.FTAG - g.FTHG
+        out.append("Q" if diff > 0 else "H" if diff == 0 else "M")
+    return " ".join(out)
 
 
 def analyse(results, home, away):
-    cols = ["FTHG", "FTAG", "HTHG", "HTAG", "HC", "AC"]
-    results = results.dropna(subset=cols)
+    results = results.dropna(subset=["FTHG", "FTAG", "HTHG", "HTAG", "HC", "AC"])
     h = results[results.HomeTeam == home].tail(LAST_GAMES)
     a = results[results.AwayTeam == away].tail(LAST_GAMES)
     if len(h) < MIN_GAMES or len(a) < MIN_GAMES:
         return None
 
-    def expected(hf, ha, af, aa):
-        # ev sahibinin vurduğu/buraxdığı + qonağın vurduğu/buraxdığı
-        return (h[hf].mean() + a[ha].mean()) / 2 + (a[af].mean() + h[aa].mean()) / 2
+    hg = (h.FTHG.mean() + a.FTHG.mean()) / 2   # ev sahibinin gözlənilən qolu
+    ag = (a.FTAG.mean() + h.FTAG.mean()) / 2   # qonağın gözlənilən qolu
+    first = (h.HTHG.mean() + a.HTHG.mean() + a.HTAG.mean() + h.HTAG.mean()) / 2
+    corners = (h.HC.mean() + a.HC.mean() + a.AC.mean() + h.AC.mean()) / 2
 
-    goals = expected("FTHG", "FTHG", "FTAG", "FTAG")
-    first = expected("HTHG", "HTHG", "HTAG", "HTAG")
-    corners = expected("HC", "HC", "AC", "AC")
+    win = draw = loss = 0.0
+    scores = []
+    for i in range(11):
+        for j in range(11):
+            p = pois(hg, i) * pois(ag, j)
+            scores.append((p, f"{i}:{j}"))
+            if i > j:
+                win += p
+            elif i == j:
+                draw += p
+            else:
+                loss += p
+    total = win + draw + loss
+    chance = max(
+        [("1X (ev sahibi uduzmaz)", win + draw), ("X2 (qonaq uduzmaz)", draw + loss),
+         ("12 (heç-heçə olmaz)", win + loss)], key=lambda x: x[1])
+
+    picks = [
+        (chance[0], chance[1] / total),
+        side(over(hg + ag, 2.5), "Üst 2.5 qol", "Alt 2.5 qol"),
+        side(over(hg, 0.5) * over(ag, 0.5), "Hər iki komanda qol vurar", "Hər iki komanda qol vurmaz"),
+        side(over(first, 0.5), "1-ci hissədə qol olar", "1-ci hissədə qol olmaz"),
+        side(over(corners, 9.5), "Üst 9.5 korner", "Alt 9.5 korner"),
+    ]
+    picks.sort(key=lambda x: x[1], reverse=True)
+    total_goals = hg + ag
+    markets = [
+        ("Ev sahibinin qələbəsi", win / total),
+        ("Heç-heçə", draw / total),
+        ("Qonağın qələbəsi", loss / total),
+        ("Üst 1.5 qol", over(total_goals, 1.5)),
+        ("Üst 2.5 qol", over(total_goals, 2.5)),
+        ("Üst 3.5 qol", over(total_goals, 3.5)),
+        ("Hər iki komanda qol vurar", over(hg, 0.5) * over(ag, 0.5)),
+        ("1-ci hissədə qol", over(first, 0.5)),
+        ("Üst 8.5 korner", over(corners, 8.5)),
+        ("Üst 9.5 korner", over(corners, 9.5)),
+        ("Üst 10.5 korner", over(corners, 10.5)),
+    ]
+    if {"HY", "AY"} <= set(results.columns):
+        cards = (h.HY.mean() + h.AY.mean() + a.HY.mean() + a.AY.mean()) / 2
+        if pd.notna(cards):
+            markets += [("Üst 3.5 sarı kart", over(cards, 3.5)),
+                        ("Üst 4.5 sarı kart", over(cards, 4.5))]
+
+    stats = pd.DataFrame({
+        "Göstərici": ["Vurduğu qol", "Buraxdığı qol", "Qazandığı korner"],
+        "Ev sahibi (evdə)": [h.FTHG.mean(), h.FTAG.mean(), h.HC.mean()],
+        "Qonaq (səfərdə)": [a.FTAG.mean(), a.FTHG.mean(), a.AC.mean()],
+    }).round(2)
+
+    h2h = results[((results.HomeTeam == home) & (results.AwayTeam == away)) |
+                  ((results.HomeTeam == away) & (results.AwayTeam == home))].tail(5)
+
     return {
-        "goals": goals,
-        "corners": corners,
-        "Üst 2.5 qol": over(goals, 2.5),
-        "Alt 2.5 qol": 1 - over(goals, 2.5),
-        "1-ci hissə qol": over(first, 0.5),
-        "Üst 9.5 korner": over(corners, 9.5),
-        "Alt 9.5 korner": 1 - over(corners, 9.5),
+        "picks": picks[:4], "goals": total_goals, "corners": corners,
+        "hg": hg, "ag": ag, "markets": markets, "stats": stats,
+        "scores": sorted(scores, reverse=True)[:3], "total": total,
+        "form_h": form(results, home), "form_a": form(results, away),
+        "h2h": [f"{g.Date}: {g.HomeTeam} {int(g.FTHG)}:{int(g.FTAG)} {g.AwayTeam}"
+                for _, g in h2h.iterrows()],
     }
 
 
@@ -82,10 +162,8 @@ except Exception as e:
     st.stop()
 
 fixtures = fixtures[fixtures.Div.isin(LEAGUES)].copy()
-kick = pd.to_datetime(
-    fixtures.Date + " " + fixtures.Time.fillna("12:00"),
-    dayfirst=True, errors="coerce",
-)
+kick = pd.to_datetime(fixtures.Date + " " + fixtures.Time.fillna("12:00"),
+                      dayfirst=True, errors="coerce")
 fixtures["kick"] = kick.dt.tz_localize("Europe/London").dt.tz_convert(BAKU)
 fixtures = fixtures.dropna(subset=["kick"]).sort_values("kick")
 
@@ -96,39 +174,34 @@ if not days:
     st.stop()
 
 day = st.selectbox("Gün", days, format_func=lambda d: d.strftime("%d.%m.%Y"))
-threshold = st.slider("Güclü seçim üçün minimum ehtimal, %", 55, 85, 65) / 100
 
-matches, strong, skipped = [], [], 0
-with st.spinner("Oyunlar analiz olunur..."):
-    for _, m in fixtures[fixtures.kick.dt.date == day].iterrows():
-        try:
-            res = load_csv(f"{BASE}/mmz4281/{season_code()}/{m.Div}.csv")
-            r = analyse(res, m.HomeTeam, m.AwayTeam)
-        except Exception:
-            r = None
-        if r is None:
-            skipped += 1
-            continue
-        name = f"{m.kick:%H:%M}  {m.HomeTeam} - {m.AwayTeam}"
-        matches.append((name, LEAGUES[m.Div], r))
-        for key, p in r.items():
-            if key not in ("goals", "corners") and p >= threshold:
-                strong.append((p, name, key))
-
-st.subheader("Ən güclü seçimlər")
-if not strong:
-    st.write("Bu gün seçilmiş həddi keçən təxmin yoxdur.")
-for p, name, key in sorted(strong, reverse=True)[:10]:
-    st.write(f"**{key}: {p:.0%}**  \n{name}")
-
-st.subheader(f"Bütün oyunlar ({len(matches)})")
-for name, league, r in matches:
-    with st.expander(name):
-        st.caption(league)
-        st.write(f"Gözlənilən qol: {r['goals']:.1f}, korner: {r['corners']:.1f}")
-        for key, p in r.items():
-            if key not in ("goals", "corners"):
-                st.progress(float(p), text=f"{key}: {p:.0%}")
+skipped = 0
+for _, m in fixtures[fixtures.kick.dt.date == day].iterrows():
+    try:
+        res = load_results(m.Div)
+        r = analyse(res, m.HomeTeam, m.AwayTeam)
+    except Exception:
+        r = None
+    if r is None:
+        skipped += 1
+        continue
+    with st.container(border=True):
+        st.markdown(f"**{m.kick:%H:%M}  {m.HomeTeam} - {m.AwayTeam}**")
+        st.caption(f"{LEAGUES[m.Div]} | gözlənilən qol {r['goals']:.1f}, korner {r['corners']:.1f}")
+        for label, p in r["picks"]:
+            st.progress(min(float(p), 1.0), text=f"{label}: {p:.0%}")
+        with st.expander("Ətraflı analiz"):
+            st.write(f"Gözlənilən qol: {m.HomeTeam} {r['hg']:.1f}, {m.AwayTeam} {r['ag']:.1f}")
+            st.write(f"Forma (soldan köhnə): {m.HomeTeam} **{r['form_h']}**, "
+                     f"{m.AwayTeam} **{r['form_a']}**")
+            st.dataframe(r["stats"], hide_index=True)
+            st.write("Ən ehtimallı hesablar: " + ", ".join(
+                f"{sc} ({p / r['total']:.0%})" for p, sc in r["scores"]))
+            for label, p in r["markets"]:
+                st.progress(min(float(p), 1.0), text=f"{label}: {p:.0%}")
+            st.write("**Qarşılıqlı oyunlar**")
+            for line in r["h2h"] or ["Son iki mövsümdə məlumat yoxdur."]:
+                st.write(line)
 
 if skipped:
     st.caption(f"{skipped} oyun kifayət qədər məlumat olmadığı üçün göstərilmədi.")
